@@ -45,6 +45,7 @@ enum EntryStorage {
     static func save(_ entries: [Entry]) {
         if let data = try? JSONEncoder().encode(entries) {
             UserDefaults.standard.set(data, forKey: key)
+            UserDefaults.standard.synchronize()
         }
     }
 }
@@ -169,7 +170,7 @@ enum OCRService {
 
         // 分类关键词
         let keywordMap: [(String, [String])] = [
-            ("餐饮", ["饭", "餐", "咖啡", "奶茶", "外卖", "食堂", "面馆", "小吃", "星巴克", "瑞幸", "麦当劳", "肯德基"]),
+            ("餐饮", ["饭", "餐", "咖啡", "奶茶", "外卖", "食堂", "美食", "学院", "面馆", "小吃", "星巴克", "瑞幸", "麦当劳", "肯德基"]),
             ("交通", ["地铁", "公交", "打车", "滴滴", "加油", "停车", "高铁", "机票"]),
             ("购物", ["超市", "便利店", "淘宝", "京东", "拼多多", "商场", "商店"]),
             ("住房", ["房租", "水电", "物业", "燃气"]),
@@ -200,6 +201,24 @@ enum OCRService {
 // MARK: - 灵动岛 Live Activity
 
 enum LiveActivityService {
+    static func showAndWait(title: String, detail: String, isWarning: Bool = false) async {
+        guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
+        let state = JiZhangAttributes.ContentState(title: title, detail: detail, isWarning: isWarning)
+        for activity in Activity<JiZhangAttributes>.activities {
+            await activity.end(nil, dismissalPolicy: .immediate)
+        }
+        let activity = try? Activity.request(
+            attributes: JiZhangAttributes(),
+            content: ActivityContent(state: state, staleDate: Date().addingTimeInterval(30))
+        )
+        if let activity {
+            Task {
+                try? await Task.sleep(nanoseconds: 8_000_000_000)
+                await activity.end(nil, dismissalPolicy: .immediate)
+            }
+        }
+    }
+
     static func show(title: String, detail: String, isWarning: Bool = false) {
         guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
         let state = JiZhangAttributes.ContentState(title: title, detail: detail, isWarning: isWarning)
@@ -235,8 +254,9 @@ struct QuickRecordIntent: AppIntent {
         }
         var entries = EntryStorage.load()
         let duplicate = entries.contains {
-            abs($0.amount - amount) < 0.01 && $0.merchant == result.merchant
-                && Date().timeIntervalSince($0.date) < 600
+            abs($0.amount - amount) < 0.01 && !result.merchant.isEmpty
+                && $0.merchant == result.merchant
+                && Date().timeIntervalSince($0.date) < 120
         }
         if duplicate {
             return .result(dialog: "这笔刚刚已经记过了，没有重复记")
@@ -246,7 +266,7 @@ struct QuickRecordIntent: AppIntent {
                           payment: result.payment, source: "一键记账")
         entries.append(entry)
         EntryStorage.save(entries)
-        LiveActivityService.show(title: "记好了",
+        await LiveActivityService.showAndWait(title: "记好了",
                                  detail: "\(result.merchant.isEmpty ? result.category : result.merchant) \(moneyText(amount, hidden: false))")
         return .result(dialog: "记好了：\(result.category) \(moneyText(amount, hidden: false))")
     }
@@ -373,6 +393,7 @@ struct ContentView: View {
     @State private var showingPicker = false
     @State private var toast: String?
     @State private var categoryFilter: String?
+    @Environment(\.scenePhase) private var scenePhase
 
     private var monthEntries: [Entry] {
         store.entries.filter {
@@ -503,6 +524,9 @@ struct ContentView: View {
             pickerItem = nil
         }
         .onAppear { store.reload() }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { store.reload() }
+        }
     }
 
     private var topBar: some View {
