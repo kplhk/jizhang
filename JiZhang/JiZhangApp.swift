@@ -614,11 +614,11 @@ struct ContentView: View {
                     Label("月预算", systemImage: "target")
                     Spacer()
                     if appearance.monthlyBudget > 0 {
-                        let left = appearance.monthlyBudget - expense
-                        Text(left >= 0
-                             ? "还剩 \(moneyText(left, hidden: appearance.amountsHidden))"
-                             : "已超支 \(moneyText(-left, hidden: appearance.amountsHidden))")
-                            .foregroundStyle(left >= 0 ? .primary : .red)
+                        let left: Double = appearance.monthlyBudget - expense
+                        let leftText: String = moneyText(abs(left), hidden: appearance.amountsHidden)
+                        let budgetText: String = left >= 0 ? "还剩 " + leftText : "已超支 " + leftText
+                        Text(budgetText)
+                            .foregroundStyle(left >= 0 ? Color.primary : Color.red)
                     } else {
                         Text("设置每月上限 →").foregroundStyle(.secondary)
                     }
@@ -811,9 +811,11 @@ struct EntryRow: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
-                Text("\(entry.isIncome ? "+" : "-")\(moneyText(entry.amount, hidden: appearance.amountsHidden))")
+                let sign: String = entry.isIncome ? "+" : "-"
+                let amountText: String = moneyText(entry.amount, hidden: appearance.amountsHidden)
+                Text(sign + amountText)
                     .font(.headline).monospacedDigit()
-                    .foregroundStyle(entry.isIncome ? .green : .primary)
+                    .foregroundStyle(entry.isIncome ? Color.green : Color.primary)
             }
             .padding(12)
             .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20))
