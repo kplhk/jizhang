@@ -17,8 +17,9 @@ struct JiZhangLiveActivity: Widget {
                 Image(systemName: context.state.isWarning ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
                     .foregroundStyle(context.state.isWarning ? .red : .green)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(context.state.title).font(.headline)
-                    Text(context.state.detail).font(.subheadline).foregroundStyle(.secondary)
+                    Text(context.state.title).font(.headline).foregroundStyle(.white)
+                    Text(context.state.detail).font(.subheadline)
+                        .foregroundStyle(.white.opacity(0.75)).lineLimit(1)
                 }
                 Spacer()
             }
@@ -34,14 +35,16 @@ struct JiZhangLiveActivity: Widget {
                 DynamicIslandExpandedRegion(.center) {
                     VStack(spacing: 2) {
                         Text(context.state.title).font(.headline)
-                        Text(context.state.detail).font(.subheadline).foregroundStyle(.secondary)
+                        Text(context.state.detail).font(.subheadline)
+                            .foregroundStyle(.secondary).lineLimit(1)
                     }
                 }
             } compactLeading: {
                 Image(systemName: context.state.isWarning ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
                     .foregroundStyle(context.state.isWarning ? .red : .green)
             } compactTrailing: {
-                Text(context.state.detail)
+                // 紧凑态只放金额，商家名长了会把金额截掉
+                Text(context.state.detail.components(separatedBy: " ").last ?? context.state.detail)
                     .font(.caption2)
                     .lineLimit(1)
             } minimal: {
