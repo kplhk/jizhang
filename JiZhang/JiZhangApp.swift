@@ -27,6 +27,29 @@ struct Entry: Identifiable, Codable, Equatable {
     var note: String
     var payment: String
     var source: String = "手动"
+
+    // 旧版数据没有 source 字段，合成解码会整批失败导致账目被清空，必须手动容错
+    enum CodingKeys: String, CodingKey {
+        case id, amount, isIncome, category, date, merchant, note, payment, source
+    }
+    init(id: UUID = UUID(), amount: Double, isIncome: Bool, category: String, date: Date,
+         merchant: String, note: String, payment: String, source: String = "手动") {
+        self.id = id; self.amount = amount; self.isIncome = isIncome; self.category = category
+        self.date = date; self.merchant = merchant; self.note = note
+        self.payment = payment; self.source = source
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        amount = try c.decode(Double.self, forKey: .amount)
+        isIncome = try c.decode(Bool.self, forKey: .isIncome)
+        category = try c.decode(String.self, forKey: .category)
+        date = try c.decode(Date.self, forKey: .date)
+        merchant = try c.decodeIfPresent(String.self, forKey: .merchant) ?? ""
+        note = try c.decodeIfPresent(String.self, forKey: .note) ?? ""
+        payment = try c.decodeIfPresent(String.self, forKey: .payment) ?? "微信"
+        source = try c.decodeIfPresent(String.self, forKey: .source) ?? "手动"
+    }
 }
 
 let expenseCategories = ["餐饮", "交通", "购物", "住房", "娱乐", "医疗", "学习", "其他"]
@@ -37,11 +60,12 @@ let paymentMethods = ["微信", "支付宝", "银行卡", "现金", "其他"]
 
 enum EntryStorage {
     static let key = "entries_v1"
-    static func load() -> [Entry] {
-        guard let data = UserDefaults.standard.data(forKey: key),
-              let decoded = try? JSONDecoder().decode([Entry].self, from: data) else { return [] }
-        return decoded
+    /// nil = 有数据但解码失败（绝不能当空账本覆盖回去）；[] = 确实没数据
+    static func loadOptional() -> [Entry]? {
+        guard let data = UserDefaults.standard.data(forKey: key) else { return [] }
+        return try? JSONDecoder().decode([Entry].self, from: data)
     }
+    static func load() -> [Entry] { loadOptional() ?? [] }
     static func save(_ entries: [Entry]) {
         if let data = try? JSONEncoder().encode(entries) {
             UserDefaults.standard.set(data, forKey: key)
@@ -55,12 +79,24 @@ final class Store: ObservableObject {
     @Published var entries: [Entry] = EntryStorage.load() {
         didSet { EntryStorage.save(entries) }
     }
-    func reload() { entries = EntryStorage.load() }
-    func add(_ entry: Entry) { entries.append(entry) }
+    func reload() {
+        // 解码失败时保留内存里的数据，不要把空数组写回去毁掉账本
+        guard let loaded = EntryStorage.loadOptional() else { return }
+        if loaded != entries { entries = loaded }
+    }
+    // 每次改动前先和磁盘对齐，避免覆盖快捷指令在后台写入的账
+    func add(_ entry: Entry) {
+        reload()
+        if !entries.contains(where: { $0.id == entry.id }) { entries.append(entry) }
+    }
     func update(_ entry: Entry) {
+        reload()
         if let i = entries.firstIndex(where: { $0.id == entry.id }) { entries[i] = entry }
     }
-    func remove(id: UUID) { entries.removeAll { $0.id == id } }
+    func remove(id: UUID) {
+        reload()
+        entries.removeAll { $0.id == id }
+    }
 }
 
 // MARK: - 工具
@@ -73,7 +109,8 @@ func numericDate(_ date: Date, _ format: String) -> String {
 }
 
 func moneyText(_ value: Double, hidden: Bool) -> String {
-    hidden ? "¥••••" : String(format: "¥%.2f", value)
+    if hidden { return "¥••••" }
+    return value < 0 ? String(format: "-¥%.2f", -value) : String(format: "¥%.2f", value)
 }
 
 extension Color {
@@ -91,7 +128,8 @@ extension Color {
         let ui = UIColor(self)
         var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
         ui.getRed(&r, green: &g, blue: &b, alpha: &a)
-        return String(format: "#%02x%02x%02x", Int(r * 255), Int(g * 255), Int(b * 255))
+        func byte(_ x: CGFloat) -> Int { Int(min(max(x, 0), 1) * 255) }
+        return String(format: "#%02x%02x%02x", byte(r), byte(g), byte(b))
     }
 }
 
@@ -109,6 +147,7 @@ struct OCRResult {
     var category: String = "其他"
     var payment: String = "微信"
     var isIncome: Bool = false
+    var date: Date?
     var rawText: String = ""
 }
 
@@ -131,7 +170,20 @@ enum OCRService {
             request.recognitionLevel = .accurate
             request.recognitionLanguages = ["zh-Hans", "en-US"]
             request.usesLanguageCorrection = false
-            let handler = VNImageRequestHandler(cgImage: cg, options: [:])
+            // cgImage 不带方向信息，横拍的小票不传 orientation 会识别成横排乱码
+            let orientation: CGImagePropertyOrientation
+            switch image.imageOrientation {
+            case .up: orientation = .up
+            case .down: orientation = .down
+            case .left: orientation = .left
+            case .right: orientation = .right
+            case .upMirrored: orientation = .upMirrored
+            case .downMirrored: orientation = .downMirrored
+            case .leftMirrored: orientation = .leftMirrored
+            case .rightMirrored: orientation = .rightMirrored
+            @unknown default: orientation = .up
+            }
+            let handler = VNImageRequestHandler(cgImage: cg, orientation: orientation, options: [:])
             DispatchQueue.global(qos: .userInitiated).async {
                 do { try handler.perform([request]) } catch { finish([]) }
             }
@@ -139,62 +191,150 @@ enum OCRService {
         return parse(lines: lines)
     }
 
-    static func parse(lines: [String]) -> OCRResult {
+    static func parse(lines rawLines: [String]) -> OCRResult {
         var result = OCRResult()
+        // 全角数字/符号转半角，负号统一，OCR 常把 ¥ 认成 ￥ 或带空格
+        let lines = rawLines.map { line -> String in
+            var t = line.applyingTransform(.fullwidthToHalfwidth, reverse: false) ?? line
+            t = t.replacingOccurrences(of: "−", with: "-")
+                 .replacingOccurrences(of: "–", with: "-")
+            return t.trimmingCharacters(in: .whitespaces)
+        }.filter { !$0.isEmpty }
         result.rawText = lines.joined(separator: "\n")
         let text = result.rawText
 
-        // 金额：优先抓 ¥/￥ 后的数字，其次抓带两位小数的数字，取最大合理值
-        var candidates: [Double] = []
-        let patterns = ["[¥￥]\\s*([0-9][0-9,]*\\.[0-9]{2})", "([0-9][0-9,]*\\.[0-9]{2})"]
-        for pattern in patterns {
-            if let regex = try? NSRegularExpression(pattern: pattern) {
-                let ns = text as NSString
-                for m in regex.matches(in: text, range: NSRange(location: 0, length: ns.length)) {
-                    if m.numberOfRanges > 1 {
-                        let s = ns.substring(with: m.range(at: 1)).replacingOccurrences(of: ",", with: "")
-                        if let v = Double(s), v > 0, v < 1_000_000 { candidates.append(v) }
+        // 金额：按行打分挑最像"实付金额"的，不再无脑取最大值
+        // （余额、原价、优惠金额、日期 2026.12.28 都会比实付大）
+        let excludeWords = ["余额", "可用", "原价", "优惠", "立减", "积分", "抵扣", "订单号", "交易单号", "商户单号"]
+        let strongWords = ["实付", "实收", "付款金额", "支付金额", "收款金额", "到账金额", "消费金额", "金额"]
+        var best: (score: Int, value: Double)?
+        // ¥ 后可无小数（¥10）；纯小数要求前后不是数字/点，避免抓到日期和单号
+        let patterns = ["[¥￥]\\s*([0-9][0-9,]*(?:\\.[0-9]{1,2})?)(?![0-9])",
+                        "(?<![0-9.])([0-9][0-9,]*\\.[0-9]{2})(?![0-9.])"]
+        for (pi, pattern) in patterns.enumerated() {
+            guard let regex = try? NSRegularExpression(pattern: pattern) else { continue }
+            for line in lines {
+                if excludeWords.contains(where: { line.contains($0) }) { continue }
+                let ns = line as NSString
+                for m in regex.matches(in: line, range: NSRange(location: 0, length: ns.length))
+                where m.numberOfRanges > 1 {
+                    let raw = ns.substring(with: m.range(at: 1)).replacingOccurrences(of: ",", with: "")
+                    guard let v = Double(raw), v > 0, v < 1_000_000 else { continue }
+                    var score = pi == 0 ? 2 : 0
+                    if strongWords.contains(where: { line.contains($0) }) { score += 4 }
+                    if line.contains("-¥") || line.contains("-￥") || line.contains("+¥") || line.contains("+￥") { score += 3 }
+                    if best == nil || score > best!.score || (score == best!.score && v > best!.value) {
+                        best = (score, v)
                     }
                 }
             }
-            if !candidates.isEmpty { break }
+            if best != nil { break }
         }
-        result.amount = candidates.max()
+        result.amount = best?.value
+
+        // 交易日期：截图里有就用截图的，没有才用今天
+        result.date = parseDate(text)
 
         // 支付方式与收支
         if text.contains("支付宝") { result.payment = "支付宝" }
         else if text.contains("微信") { result.payment = "微信" }
-        if text.contains("收款") || text.contains("到账") || text.contains("收入") {
+        else if text.contains("银行卡") || text.contains("信用卡") || text.contains("储蓄卡") { result.payment = "银行卡" }
+        else if text.contains("现金") { result.payment = "现金" }
+        let expenseWords = ["付款成功", "支付成功", "付款金额", "支付金额", "实付", "已支付", "支出", "消费金额", "扣款"]
+        let incomeWords = ["收款成功", "已到账", "到账金额", "收到转账", "收款到账", "向你转账", "转账给你"]
+        if text.contains("-¥") || text.contains("-￥") || expenseWords.contains(where: { text.contains($0) }) {
+            result.isIncome = false
+        } else if text.contains("+¥") || text.contains("+￥") || incomeWords.contains(where: { text.contains($0) }) {
             result.isIncome = true
         }
 
-        // 分类关键词
+        // 分类关键词（去掉单字和"学院"这类会误伤的词）
         let keywordMap: [(String, [String])] = [
-            ("餐饮", ["饭", "餐", "咖啡", "奶茶", "外卖", "食堂", "美食", "学院", "面馆", "小吃", "星巴克", "瑞幸", "麦当劳", "肯德基"]),
-            ("交通", ["地铁", "公交", "打车", "滴滴", "加油", "停车", "高铁", "机票"]),
-            ("购物", ["超市", "便利店", "淘宝", "京东", "拼多多", "商场", "商店"]),
-            ("住房", ["房租", "水电", "物业", "燃气"]),
-            ("娱乐", ["电影", "游戏", "会员", "视频", "音乐"]),
-            ("医疗", ["药", "医院", "诊所"]),
-            ("学习", ["书", "课程", "文具", "打印"])
+            ("餐饮", ["餐厅", "饭店", "咖啡", "奶茶", "外卖", "食堂", "美食", "面馆", "小吃", "星巴克", "瑞幸", "麦当劳", "肯德基", "火锅", "烧烤", "面包", "甜品"]),
+            ("交通", ["地铁", "公交", "打车", "滴滴", "加油", "停车", "高铁", "机票", "火车", "共享单车"]),
+            ("购物", ["超市", "便利店", "淘宝", "京东", "拼多多", "商场", "商店", "百货"]),
+            ("住房", ["房租", "水电", "物业", "燃气", "电费", "水费"]),
+            ("娱乐", ["电影", "游戏", "会员", "视频", "音乐", "KTV", "ktv"]),
+            ("医疗", ["药店", "医院", "诊所", "药房"]),
+            ("学习", ["书店", "课程", "文具", "打印", "学费"])
         ]
         for (cat, words) in keywordMap where words.contains(where: { text.contains($0) }) {
             result.category = cat
             break
         }
-        if result.isIncome { result.category = "其他" }
+        if result.isIncome {
+            if text.contains("工资") || text.contains("薪") { result.category = "工资" }
+            else if text.contains("红包") { result.category = "红包" }
+            else { result.category = "其他" }
+        }
 
-        // 商家：取第一行像店名的文字（排除金额/支付成功等）
-        let skipWords = ["支付成功", "付款成功", "交易成功", "微信支付", "支付宝", "¥", "￥", "订单", "金额"]
-        for line in lines {
-            let t = line.trimmingCharacters(in: .whitespaces)
-            if t.count >= 2, t.count <= 20, !skipWords.contains(where: { t.contains($0) }),
-               Double(t) == nil {
-                result.merchant = t
-                break
+        result.merchant = parseMerchant(lines)
+        return result
+    }
+
+    private static func parseDate(_ text: String) -> Date? {
+        let patterns = ["(20[0-9]{2})[-/.年]([0-9]{1,2})[-/.月]([0-9]{1,2})日?",
+                        "([0-9]{1,2})月([0-9]{1,2})日"]
+        for (i, pattern) in patterns.enumerated() {
+            guard let regex = try? NSRegularExpression(pattern: pattern),
+                  let m = regex.firstMatch(in: text, range: NSRange(location: 0, length: (text as NSString).length))
+            else { continue }
+            let ns = text as NSString
+            func num(_ idx: Int) -> Int { Int(ns.substring(with: m.range(at: idx))) ?? 0 }
+            var comps = DateComponents()
+            if i == 0 {
+                comps.year = num(1); comps.month = num(2); comps.day = num(3)
+            } else {
+                comps.year = Calendar.current.component(.year, from: Date())
+                comps.month = num(1); comps.day = num(2)
+            }
+            guard (1...12).contains(comps.month ?? 0), (1...31).contains(comps.day ?? 0),
+                  let d = Calendar.current.date(from: comps),
+                  Calendar.current.component(.month, from: d) == comps.month,
+                  Calendar.current.component(.day, from: d) == comps.day else { continue }
+            // 未来日期多半是抓错了（比如有效期），不用
+            if d > Date().addingTimeInterval(86400) { continue }
+            // 保留当前时分，避免账目排到当天最前面/最后面错位
+            let now = Calendar.current.dateComponents([.hour, .minute, .second], from: Date())
+            var merged = Calendar.current.dateComponents([.year, .month, .day], from: d)
+            merged.hour = now.hour; merged.minute = now.minute; merged.second = now.second
+            return Calendar.current.date(from: merged) ?? d
+        }
+        return nil
+    }
+
+    private static func parseMerchant(_ lines: [String]) -> String {
+        // 先找"收款方/商家/对方"标签，取同行冒号后或下一行
+        let labels = ["收款方", "商家名称", "商家", "对方", "付款给", "收款人"]
+        for (i, line) in lines.enumerated() {
+            for label in labels where line.contains(label) {
+                if line.contains("单号") || line.contains("订单") { continue }
+                let after = line.components(separatedBy: label).last ?? ""
+                    .trimmingCharacters(in: CharacterSet(charactersIn: "：: 　"))
+                if after.count >= 2, after.count <= 30, !after.contains("¥"),
+                   after.range(of: "^[0-9:：./\\- ]+$", options: .regularExpression) == nil { return after }
+                if i + 1 < lines.count {
+                    let next = lines[i + 1]
+                    if next.count >= 2, next.count <= 30, !next.contains("¥") { return next }
+                }
             }
         }
-        return result
+        // 否则取第一行像店名的：排除时间、日期、金额、状态词、字段名
+        let skipWords = ["支付成功", "付款成功", "交易成功", "微信支付", "支付宝", "¥", "￥",
+                         "订单", "金额", "账单详情", "付款方式", "交易时间", "完成", "返回",
+                         "零钱", "银行卡", "信用卡", "储蓄卡", "收款方", "付款方", "备注",
+                         "已支付", "支付完成", "全部账单", "查找交易"]
+        for line in lines {
+            let t = line
+            if t.count < 2 || t.count > 24 { continue }
+            if skipWords.contains(where: { t.contains($0) }) { continue }
+            if Double(t) != nil { continue }
+            // 纯时间 22:15 / 纯日期 / 纯数字符号行不是商家
+            if t.range(of: "^[0-9:：./\\- ]+$", options: .regularExpression) != nil { continue }
+            if t.range(of: "^[0-9]{4}[-/]", options: .regularExpression) != nil { continue }
+            return t
+        }
+        return ""
     }
 }
 
@@ -255,19 +395,20 @@ struct QuickRecordIntent: AppIntent {
         var entries = EntryStorage.load()
         let duplicate = entries.contains {
             abs($0.amount - amount) < 0.01 && !result.merchant.isEmpty
-                && $0.merchant == result.merchant
+                && $0.merchant == result.merchant && $0.isIncome == result.isIncome
                 && Date().timeIntervalSince($0.date) < 120
         }
         if duplicate {
             return .result(dialog: "这笔刚刚已经记过了，没有重复记")
         }
         let entry = Entry(amount: amount, isIncome: result.isIncome, category: result.category,
-                          date: Date(), merchant: result.merchant, note: "",
+                          date: result.date ?? Date(), merchant: result.merchant, note: "",
                           payment: result.payment, source: "一键记账")
         entries.append(entry)
         EntryStorage.save(entries)
+        let hidden = UserDefaults.standard.bool(forKey: "amountsHidden")
         await LiveActivityService.showAndWait(title: "记好了",
-                                 detail: "\(result.merchant.isEmpty ? result.category : result.merchant) \(moneyText(amount, hidden: false))")
+                                 detail: "\(result.merchant.isEmpty ? result.category : result.merchant) \(moneyText(amount, hidden: hidden))")
         return .result(dialog: "记好了：\(result.category) \(moneyText(amount, hidden: false))")
     }
 }
@@ -283,6 +424,7 @@ struct JiZhangShortcuts: AppShortcutsProvider {
 
 // MARK: - 外观设置
 
+@MainActor
 final class Appearance: ObservableObject {
     @AppStorage("buttonColorHex") var buttonColorHex: String = "#3d3d3d" { didSet { objectWillChange.send() } }
     @AppStorage("monthlyBudget") var monthlyBudget: Double = 0 { didSet { objectWillChange.send() } }
@@ -302,11 +444,22 @@ final class Appearance: ObservableObject {
         guard let data = try? Data(contentsOf: customBackgroundURL) else { return nil }
         return UIImage(data: data)
     }
-    func setCustomBackground(_ data: Data) {
-        if let img = UIImage(data: data), let jpg = img.jpegData(compressionQuality: 0.85) {
-            try? jpg.write(to: customBackgroundURL)
-            backgroundVersion += 1
+    @discardableResult
+    func setCustomBackground(_ data: Data) -> Bool {
+        guard let img = UIImage(data: data) else { return false }
+        // 缩到最长边 1600 再存，原图几十 MB 每次渲染解码会卡
+        let maxSide: CGFloat = 1600
+        let scale = min(1, maxSide / max(img.size.width, img.size.height))
+        let target = CGSize(width: img.size.width * scale, height: img.size.height * scale)
+        let resized = UIGraphicsImageRenderer(size: target).image { _ in
+            img.draw(in: CGRect(origin: .zero, size: target))
         }
+        guard let jpg = resized.jpegData(compressionQuality: 0.85) else { return false }
+        do {
+            try jpg.write(to: customBackgroundURL)
+            backgroundVersion += 1
+            return true
+        } catch { return false }
     }
     func resetBackground() {
         try? FileManager.default.removeItem(at: customBackgroundURL)
@@ -316,9 +469,11 @@ final class Appearance: ObservableObject {
 
 struct BackgroundView: View {
     @ObservedObject var appearance: Appearance
+    // 缓存解码后的图，不要每次刷新界面都读文件解码
+    @State private var cached: UIImage?
     var body: some View {
         ZStack {
-            if let img = appearance.customBackground {
+            if let img = cached {
                 Image(uiImage: img).resizable().scaledToFill()
                     .blur(radius: appearance.bgBlur)
             } else {
@@ -328,7 +483,10 @@ struct BackgroundView: View {
             Color.gray.opacity(appearance.bgOverlay)
         }
         .ignoresSafeArea()
-        .id(appearance.backgroundVersion)
+        .onAppear { cached = appearance.customBackground }
+        .onChange(of: appearance.backgroundVersion) { _, _ in
+            cached = appearance.customBackground
+        }
     }
 }
 
@@ -403,19 +561,27 @@ struct ContentView: View {
     private var visibleEntries: [Entry] {
         monthEntries.filter { e in
             (categoryFilter == nil || e.category == categoryFilter)
-                && (search.isEmpty || e.merchant.contains(search)
-                    || e.note.contains(search) || e.category.contains(search))
+                && (search.isEmpty || e.merchant.localizedCaseInsensitiveContains(search)
+                    || e.note.localizedCaseInsensitiveContains(search)
+                    || e.category.localizedCaseInsensitiveContains(search)
+                    || e.payment.localizedCaseInsensitiveContains(search))
         }
     }
     private var expense: Double { monthEntries.filter { !$0.isIncome }.reduce(0) { $0 + $1.amount } }
     private var income: Double { monthEntries.filter { $0.isIncome }.reduce(0) { $0 + $1.amount } }
     private var todayExpense: Double {
-        monthEntries.filter { !$0.isIncome && Calendar.current.isDateInToday($0.date) }
+        store.entries.filter { !$0.isIncome && Calendar.current.isDateInToday($0.date) }
             .reduce(0) { $0 + $1.amount }
     }
     private var dailyAverage: Double {
-        let day = Calendar.current.component(.day, from: Date())
-        return expense / Double(max(day, 1))
+        // 当月按已过天数，往月按整月天数，未来月不算日均
+        let cal = Calendar.current
+        if cal.isDate(month, equalTo: Date(), toGranularity: .month) {
+            return expense / Double(max(cal.component(.day, from: Date()), 1))
+        }
+        if month > Date() { return 0 }
+        let days = cal.range(of: .day, in: .month, for: month)?.count ?? 30
+        return expense / Double(days)
     }
     private var grouped: [(String, [Entry])] {
         Dictionary(grouping: visibleEntries) { numericDate($0.date, "yyyy-MM-dd") }
@@ -476,7 +642,7 @@ struct ContentView: View {
                 }
             }
         }
-        .gesture(
+        .simultaneousGesture(
             DragGesture(minimumDistance: 24)
                 .onEnded { value in
                     if value.startLocation.x < 28, value.translation.width > 60 {
@@ -502,7 +668,11 @@ struct ContentView: View {
             BudgetSheet(appearance: appearance).presentationDetents([.medium])
         }
         .sheet(isPresented: $showingAppearance) {
-            AppearanceSheet(appearance: appearance) { pickerMode = .background; showingPicker = true }
+            AppearanceSheet(appearance: appearance) {
+                pickerMode = .background
+                // 等外观弹窗关完再弹相册，同时弹会失败
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { showingPicker = true }
+            }
         }
         .sheet(isPresented: $showingShortcutHelp) {
             ShortcutHelpSheet(appearance: appearance)
@@ -516,8 +686,10 @@ struct ContentView: View {
             case .background:
                 Task {
                     if let data = try? await item.loadTransferable(type: Data.self) {
-                        appearance.setCustomBackground(data)
-                        showToast("背景已更换")
+                        let ok = appearance.setCustomBackground(data)
+                        showToast(ok ? "背景已更换" : "这张图读不了，换一张试试")
+                    } else {
+                        showToast("这张图读不了，换一张试试")
                     }
                 }
             }
@@ -590,7 +762,11 @@ struct ContentView: View {
                         HStack {
                             Text(day).font(.subheadline).bold().monospacedDigit()
                             Spacer()
-                            Text("支出 \(moneyText(items.filter { !$0.isIncome }.reduce(0) { $0 + $1.amount }, hidden: appearance.amountsHidden))")
+                            let dayOut = items.filter { !$0.isIncome }.reduce(0) { $0 + $1.amount }
+                            let dayIn = items.filter { $0.isIncome }.reduce(0) { $0 + $1.amount }
+                            Text(dayIn > 0
+                                 ? "支出 \(moneyText(dayOut, hidden: appearance.amountsHidden)) · 收入 \(moneyText(dayIn, hidden: appearance.amountsHidden))"
+                                 : "支出 \(moneyText(dayOut, hidden: appearance.amountsHidden))")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                         .padding(.horizontal, 12).padding(.vertical, 6)
@@ -620,7 +796,7 @@ struct ContentView: View {
     private var summaryCard: some View {
         VStack(spacing: 10) {
             HStack {
-                Text("本月结余").font(.subheadline).foregroundStyle(.secondary)
+                Text(Calendar.current.isDate(month, equalTo: Date(), toGranularity: .month) ? "本月结余" : "\(numericDate(month, "yyyy-MM")) 结余").font(.subheadline).foregroundStyle(.secondary)
                 Spacer()
                 Button { appearance.amountsHidden.toggle() } label: {
                     Image(systemName: appearance.amountsHidden ? "eye.slash.fill" : "eye.fill")
@@ -778,31 +954,39 @@ struct ContentView: View {
             let result = await OCRService.recognize(imageData: data)
             guard let amount = result.amount else {
                 pendingDraft = Entry(amount: 0, isIncome: result.isIncome, category: result.category,
-                                     date: Date(), merchant: result.merchant, note: "",
+                                     date: result.date ?? Date(), merchant: result.merchant, note: "",
                                      payment: result.payment, source: source)
                 showToast("没识别出金额，请核对")
                 return
             }
             let duplicate = store.entries.contains {
-                abs($0.amount - amount) < 0.01 && $0.merchant == result.merchant
-                    && Date().timeIntervalSince($0.date) < 600
+                abs($0.amount - amount) < 0.01 && !result.merchant.isEmpty
+                    && $0.merchant == result.merchant && $0.isIncome == result.isIncome
+                    && Date().timeIntervalSince($0.date) < 120
             }
             if duplicate {
                 showToast("这笔刚刚已经记过了")
                 return
             }
             let entry = Entry(amount: amount, isIncome: result.isIncome, category: result.category,
-                              date: Date(), merchant: result.merchant, note: "",
+                              date: result.date ?? Date(), merchant: result.merchant, note: "",
                               payment: result.payment, source: source)
             if appearance.autoRecord {
                 store.add(entry)
                 showToast("记好了 \(moneyText(amount, hidden: appearance.amountsHidden))")
-                LiveActivityService.show(title: "记好了",
-                                         detail: "\(result.merchant.isEmpty ? result.category : result.merchant) \(moneyText(amount, hidden: false))")
-                if appearance.monthlyBudget > 0, expense + amount > appearance.monthlyBudget {
+                // 超支只看本月支出账；记好了和已超支只弹一个岛，别互相顶掉
+                let sameMonth = Calendar.current.isDate(entry.date, equalTo: Date(), toGranularity: .month)
+                let monthExpenseNow = store.entries
+                    .filter { !$0.isIncome && Calendar.current.isDate($0.date, equalTo: Date(), toGranularity: .month) }
+                    .reduce(0) { $0 + $1.amount }
+                if !result.isIncome, sameMonth, appearance.monthlyBudget > 0,
+                   monthExpenseNow > appearance.monthlyBudget {
                     LiveActivityService.show(title: "已超支",
-                                             detail: "本月支出 \(moneyText(expense + amount, hidden: false))",
+                                             detail: "本月支出 \(moneyText(monthExpenseNow, hidden: appearance.amountsHidden))",
                                              isWarning: true)
+                } else {
+                    LiveActivityService.show(title: "记好了",
+                                             detail: "\(result.merchant.isEmpty ? result.category : result.merchant) \(moneyText(amount, hidden: appearance.amountsHidden))")
                 }
             } else {
                 pendingDraft = entry
@@ -853,12 +1037,20 @@ struct EntryRow: View {
             .gesture(
                 DragGesture(minimumDistance: 16)
                     .onChanged { v in
-                        if v.translation.width > 0 { offsetX = min(v.translation.width, 160) }
+                        // 只认横滑，竖滑是滚列表，别把账单行拖歪
+                        if v.translation.width > 0,
+                           abs(v.translation.width) > abs(v.translation.height) * 1.5 {
+                            offsetX = min(v.translation.width, 160)
+                        }
                     }
                     .onEnded { v in
-                        if v.translation.width > 110 {
+                        if v.translation.width > 110,
+                           abs(v.translation.width) > abs(v.translation.height) {
                             withAnimation(.easeOut(duration: 0.2)) { offsetX = 420 }
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { onDelete() }
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                                onDelete()
+                                offsetX = 0
+                            }
                         } else {
                             withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) { offsetX = 0 }
                         }
@@ -866,6 +1058,8 @@ struct EntryRow: View {
             )
             .onTapGesture { if offsetX == 0 { onTap() } }
         }
+        .onChange(of: entry.id) { _, _ in offsetX = 0 }
+        .onAppear { offsetX = 0 }
     }
 }
 
@@ -910,7 +1104,12 @@ struct EntryFormView: View {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存") {
-                        guard let amount = Double(amountText), amount > 0 else { return }
+                        let cleaned = amountText
+                            .replacingOccurrences(of: "¥", with: "")
+                            .replacingOccurrences(of: "￥", with: "")
+                            .replacingOccurrences(of: ",", with: ".")
+                            .trimmingCharacters(in: .whitespaces)
+                        guard let amount = Double(cleaned), amount > 0, amount < 10_000_000 else { return }
                         var e = entry ?? Entry(amount: amount, isIncome: isIncome, category: category,
                                                date: date, merchant: merchant, note: note, payment: payment)
                         e.amount = amount; e.isIncome = isIncome; e.category = category
@@ -924,7 +1123,9 @@ struct EntryFormView: View {
                 if let entry {
                     amountText = entry.amount > 0 ? String(format: "%.2f", entry.amount) : ""
                     isIncome = entry.isIncome
-                    category = entry.category
+                    // 分类不在当前收支列表里（比如误判的收入+餐饮）时归到"其他"，别让选择器空白
+                    let valid = entry.isIncome ? incomeCategories : expenseCategories
+                    category = valid.contains(entry.category) ? entry.category : "其他"
                     date = entry.date
                     merchant = entry.merchant
                     note = entry.note
@@ -977,7 +1178,7 @@ struct BudgetSheet: View {
                 TextField("每月预算上限（元）", text: $text).keyboardType(.decimalPad)
                 Section {
                     ForEach([1000.0, 2000.0, 3000.0, 5000.0], id: \.self) { v in
-                        Button("¥\(Int(v))") { text = String(Int(v)) }
+                        Button("¥" + String(Int(v))) { text = String(Int(v)) }
                     }
                 }
                 if appearance.monthlyBudget > 0 {
@@ -993,13 +1194,24 @@ struct BudgetSheet: View {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存") {
-                        if let v = Double(text), v > 0 { appearance.monthlyBudget = v }
-                        dismiss()
+                        let cleaned = text.replacingOccurrences(of: ",", with: ".")
+                            .trimmingCharacters(in: .whitespaces)
+                        if cleaned.isEmpty {
+                            appearance.monthlyBudget = 0
+                            dismiss()
+                        } else if let v = Double(cleaned), v > 0 {
+                            appearance.monthlyBudget = v
+                            dismiss()
+                        }
+                        // 输入无效时不关弹窗，免得以为保存了
                     }
                 }
             }
             .onAppear {
-                if appearance.monthlyBudget > 0 { text = String(Int(appearance.monthlyBudget)) }
+                if appearance.monthlyBudget > 0 {
+                    let b = appearance.monthlyBudget
+                    text = b == b.rounded() ? String(Int(b)) : String(format: "%.2f", b)
+                }
             }
         }
         .tint(appearance.buttonColor)
@@ -1124,7 +1336,7 @@ struct AnnualView: View {
                         HStack {
                             Button { year -= 1 } label: { Image(systemName: "chevron.left") }
                             Spacer()
-                            Text("\(year) 年度账单").font(.headline).monospacedDigit()
+                            Text(String(year) + " 年度账单").font(.headline).monospacedDigit()
                             Spacer()
                             Button { year += 1 } label: { Image(systemName: "chevron.right") }
                         }
