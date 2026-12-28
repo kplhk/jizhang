@@ -4,6 +4,7 @@ import Vision
 import AppIntents
 import ActivityKit
 import UIKit
+import UniformTypeIdentifiers
 
 // MARK: - App 入口
 
@@ -206,10 +207,12 @@ enum LiveActivityService {
             for activity in Activity<JiZhangAttributes>.activities {
                 await activity.end(nil, dismissalPolicy: .immediate)
             }
-            _ = try? Activity.request(
+            let activity = try? Activity.request(
                 attributes: JiZhangAttributes(),
-                content: ActivityContent(state: state, staleDate: Date().addingTimeInterval(120))
+                content: ActivityContent(state: state, staleDate: Date().addingTimeInterval(30))
             )
+            try? await Task.sleep(nanoseconds: 8_000_000_000)
+            await activity?.end(nil, dismissalPolicy: .immediate)
         }
     }
 }
@@ -220,7 +223,9 @@ struct QuickRecordIntent: AppIntent {
     static var title: LocalizedStringResource = "一键记账"
     static var description = IntentDescription("传入付款截图，自动识别金额、商家、分类并记账")
 
-    @Parameter(title: "付款截图")
+    @Parameter(title: "付款截图",
+               supportedTypeIdentifiers: ["public.image"],
+               inputConnectionBehavior: .connectToPreviousIntentResult)
     var image: IntentFile
 
     func perform() async throws -> some IntentResult & ProvidesDialog {
@@ -1035,6 +1040,12 @@ struct ShortcutHelpSheet: View {
     var body: some View {
         NavigationStack {
             List {
+                Section("一键添加") {
+                    ShortcutsLink()
+                        .shortcutsLinkStyle(.automaticOutline)
+                    Text("点上面按钮把「一键记账」加到快捷指令，再按下面步骤在它前面加「截屏」操作。")
+                        .foregroundStyle(.secondary)
+                }
                 Section("付完款按一下，账就记好了") {
                     Text("1. 打开「快捷指令」App，新建快捷指令")
                     Text("2. 添加操作「截取屏幕快照」")
