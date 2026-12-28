@@ -9,6 +9,9 @@ targets:
     platform: iOS
     sources:
       - JiZhang
+    dependencies:
+      - target: JiZhangWidget
+        embed: true
     info:
       path: JiZhang/Info.plist
       properties:
@@ -16,13 +19,35 @@ targets:
         UILaunchStoryboardName: ""
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
-        NSPhotoLibraryUsageDescription: 用于导入小票照片记账
+        NSPhotoLibraryUsageDescription: 用于导入小票和付款截图记账、更换背景照片
         NSCameraUsageDescription: 用于拍摄小票记账
+        NSSupportsLiveActivities: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.danni.jizhang
         TARGETED_DEVICE_FAMILY: "1"
         SWIFT_VERSION: "5.9"
-        MARKETING_VERSION: "1.0"
-        CURRENT_PROJECT_VERSION: "1"
+        MARKETING_VERSION: "2.0"
+        CURRENT_PROJECT_VERSION: "2"
+        ASSETCATALOG_COMPILER_APPICON_NAME: ""
+  JiZhangWidget:
+    type: app-extension
+    platform: iOS
+    sources:
+      - JiZhangWidget
+      - JiZhang/JiZhangAttributes.swift
+    info:
+      path: JiZhangWidget/Info.plist
+      properties:
+        CFBundleDisplayName: 记账
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.danni.jizhang.widget
+        TARGETED_DEVICE_FAMILY: "1"
+        SWIFT_VERSION: "5.9"
+        MARKETING_VERSION: "2.0"
+        CURRENT_PROJECT_VERSION: "2"
+        SKIP_INSTALL: "YES"
         ASSETCATALOG_COMPILER_APPICON_NAME: ""
