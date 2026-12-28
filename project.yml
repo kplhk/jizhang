@@ -2,7 +2,7 @@ name: JiZhang
 options:
   bundleIdPrefix: com.danni
   deploymentTarget:
-    iOS: "17.0"
+    iOS: "18.0"
 targets:
   JiZhang:
     type: application
